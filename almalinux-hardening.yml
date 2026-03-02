@@ -1,0 +1,267 @@
+# ============================================================
+# Playbook: Hardening base de AlmaLinux
+# Basado en: Manual de Despliegue de Grado Empresarial
+#
+# Cómo usarlo:
+#   ansible-playbook almalinux_hardening.yml -i inventario.ini
+# ============================================================
+
+- name: Hardening base de AlmaLinux
+  hosts: servidores
+  become: true
+
+  tasks:
+    # ----------------------------------------------------------
+    # 0. PRERREQUISITOS
+    # ----------------------------------------------------------
+    - name: Instalar dependencias para gestión de SELinux
+      dnf:
+        name: python3-libselinux
+        state: present
+
+    # ----------------------------------------------------------
+    # 1. ACTUALIZACIÓN INICIAL
+    # ----------------------------------------------------------
+    - name: Aplicar todos los parches de seguridad disponibles
+      dnf:
+        name: "*"
+        state: latest
+        update_only: yes
+        security: yes
+      register: dnf_result
+
+    - name: Notificar si se aplicaron actualizaciones
+      debug:
+        msg: "Se aplicaron actualizaciones de seguridad"
+      when: dnf_result.changed
+
+    # ----------------------------------------------------------
+    # 2. DESHABILITAR SERVICIOS INNECESARIOS
+    # ----------------------------------------------------------
+    - name: Deshabilitar servicios innecesarios en servidores
+      service:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      ignore_errors: yes
+      loop:
+        - bluetooth
+        - cups
+        - avahi-daemon
+        - postfix
+
+    # ----------------------------------------------------------
+    # 3. FIREWALL
+    # ----------------------------------------------------------
+    - name: Asegurarse que firewalld está instalado
+      dnf:
+        name: firewalld
+        state: present
+
+    - name: Asegurarse que firewalld está corriendo y se activa al inicio
+      service:
+        name: firewalld
+        state: started
+        enabled: true
+
+    - name: Permitir SSH en firewalld
+      firewalld:
+        service: ssh
+        permanent: true
+        state: enabled
+        immediate: yes
+
+    - name: Configurar zona public con target DROP
+      command: firewall-cmd --permanent --zone=public --set-target=DROP
+      register: firewall_set
+      changed_when: '"success" in firewall_set.stdout'
+
+    - name: Recargar firewalld para aplicar cambios
+      systemd:
+        name: firewalld
+        state: reloaded
+
+    # ----------------------------------------------------------
+    # 4. SELINUX
+    # ----------------------------------------------------------
+    - name: Verificar estado actual de SELinux
+      command: getenforce
+      register: selinux_status
+      changed_when: false
+
+    - name: Asegurarse que SELinux está en modo Enforcing
+      selinux:
+        policy: targeted
+        state: enforcing
+      when: selinux_status.stdout != "Enforcing"
+
+    # ----------------------------------------------------------
+    # 5. SSH - ENDURECIMIENTO
+    # ----------------------------------------------------------
+    - name: Respaldo de sshd_config antes de modificar
+      copy:
+        src: /etc/ssh/sshd_config
+        dest: /etc/ssh/sshd_config.backup
+        remote_src: yes
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Deshabilitar login de root por SSH
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PermitRootLogin'
+        line: 'PermitRootLogin no'
+        validate: '/usr/sbin/sshd -t -f %s'
+
+    - name: Forzar solo autenticación por llave pública
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PasswordAuthentication'
+        line: 'PasswordAuthentication no'
+        validate: '/usr/sbin/sshd -t -f %s'
+
+    - name: Deshabilitar autenticación por desafío-respuesta
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?ChallengeResponseAuthentication'
+        line: 'ChallengeResponseAuthentication no'
+        validate: '/usr/sbin/sshd -t -f %s'
+
+    - name: Establecer tiempo de inactividad SSH
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?ClientAliveInterval'
+        line: 'ClientAliveInterval 300'
+        validate: '/usr/sbin/sshd -t -f %s'
+
+    - name: Establecer máximo de intentos de autenticación
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?MaxAuthTries'
+        line: 'MaxAuthTries 3'
+        validate: '/usr/sbin/sshd -t -f %s'
+
+    - name: Verificar configuración de SSH
+      command: /usr/sbin/sshd -t
+      register: sshd_test
+      changed_when: false
+
+    - name: Reiniciar SSH para aplicar cambios
+      service:
+        name: sshd
+        state: restarted
+      when: sshd_test.rc == 0
+
+    # ----------------------------------------------------------
+    # 6. AUDITORÍA CON AUDITD
+    # ----------------------------------------------------------
+    - name: Instalar auditd
+      dnf:
+        name: audit
+        state: present
+
+    - name: Configurar reglas básicas de auditoría
+      copy:
+        content: |
+          # Monitoreo de cambios en archivos críticos
+          -w /etc/passwd -p wa -k identity
+          -w /etc/shadow -p wa -k identity
+          -w /etc/group -p wa -k identity
+          -w /etc/sudoers -p wa -k sudoers
+          -w /etc/ssh/sshd_config -p wa -k sshd_config
+        dest: /etc/audit/rules.d/hardening.rules
+        owner: root
+        group: root
+        mode: '0600'
+      notify: reiniciar auditd
+
+    - name: Asegurarse que auditd está corriendo y se activa al inicio
+      service:
+        name: auditd
+        state: started
+        enabled: true
+
+    # ----------------------------------------------------------
+    # 7. OPCIONES DE MONTAJE RESTRICTIVAS EN /tmp
+    # ----------------------------------------------------------
+    - name: Verificar el tipo de sistema de archivos de /tmp
+      command: findmnt -n -o FSTYPE /tmp
+      register: tmp_fstype
+      changed_when: false
+      failed_when: false
+
+    - name: Aplicar opciones de seguridad en /tmp (si es tmpfs)
+      mount:
+        path: /tmp
+        opts: "defaults,noexec,nosuid,nodev"
+        state: mounted
+        src: tmpfs
+        fstype: tmpfs
+      when: tmp_fstype.stdout == "tmpfs"
+
+    - name: Verificar si /tmp está en una partición separada
+      command: findmnt -n -o SOURCE /tmp
+      register: tmp_source
+      changed_when: false
+      failed_when: false
+
+    - name: Agregar opciones a partición /tmp existente
+      mount:
+        path: /tmp
+        opts: "defaults,noexec,nosuid,nodev"
+        state: mounted
+        src: "{{ tmp_source.stdout }}"
+        fstype: "{{ tmp_fstype.stdout }}"
+        dump: 0
+        passno: 0
+      when:
+        - tmp_source.stdout != ""
+        - tmp_fstype.stdout != "tmpfs"
+
+    # ----------------------------------------------------------
+    # 8. SUDO - REGISTRAR TODOS LOS COMANDOS
+    # ----------------------------------------------------------
+    - name: Configurar sudo para registrar todos los comandos ejecutados
+      lineinfile:
+        path: /etc/sudoers
+        line: 'Defaults logfile="/var/log/sudo.log"'
+        validate: 'visudo -cf %s'
+
+    - name: Configurar timestamp timeout para sudo
+      lineinfile:
+        path: /etc/sudoers
+        line: 'Defaults timestamp_timeout=5'
+        validate: 'visudo -cf %s'
+
+    # ----------------------------------------------------------
+    # 9. SEGURIDAD ADICIONAL DEL KERNEL
+    # ----------------------------------------------------------
+    - name: Configurar parámetros de seguridad del kernel
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+        reload: yes
+      loop:
+        - { name: "net.ipv4.tcp_syncookies", value: "1" }
+        - { name: "net.ipv4.conf.all.rp_filter", value: "1" }
+        - { name: "net.ipv4.conf.default.rp_filter", value: "1" }
+        - { name: "net.ipv4.icmp_echo_ignore_broadcasts", value: "1" }
+        - { name: "net.ipv4.conf.all.accept_source_route", value: "0" }
+        - { name: "net.ipv6.conf.all.accept_source_route", value: "0" }
+
+    # ----------------------------------------------------------
+    # FIN
+    # ----------------------------------------------------------
+    - name: Mensaje de confirmación
+      debug:
+        msg: 
+          - "Hardening base completado en {{ inventory_hostname }}"
+          - "Se recomienda reiniciar el sistema para aplicar todos los cambios"
+
+  handlers:
+    - name: reiniciar auditd
+      service:
+        name: auditd
+        state: restarted
